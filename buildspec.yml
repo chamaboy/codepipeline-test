@@ -1,0 +1,80 @@
+version: 0.2
+
+# =============================================================================
+# CodeBuild buildspec.yml
+# 役割: 3コンテナをビルド・ECRプッシュし、CodeDeploy用アーティファクトを生成する
+# =============================================================================
+
+env:
+  variables:
+    AWS_DEFAULT_REGION: ap-northeast-3
+    ECR_BASE: 533876055951.dkr.ecr.ap-northeast-3.amazonaws.com
+
+phases:
+  pre_build:
+    commands:
+      - echo "=== ECR ログイン ==="
+      - aws ecr get-login-password --region $AWS_DEFAULT_REGION |
+        docker login --username AWS --password-stdin $ECR_BASE
+
+      - echo "=== イメージタグ生成 (commit hash 7桁) ==="
+      - COMMIT_HASH=$(echo $CODEBUILD_RESOLVED_SOURCE_VERSION | cut -c 1-7)
+      - IMAGE_TAG=${COMMIT_HASH:=latest}
+      - echo "Image tag: $IMAGE_TAG"
+
+  build:
+    commands:
+      - echo "=== Docker イメージビルド ==="
+
+      # nginx
+      - docker build -t htakami-wp-nginx:$IMAGE_TAG ./ecs/nginx
+      - docker tag htakami-wp-nginx:$IMAGE_TAG $ECR_BASE/htakami-wp-nginx:$IMAGE_TAG
+      - docker tag htakami-wp-nginx:$IMAGE_TAG $ECR_BASE/htakami-wp-nginx:latest
+
+      # php-fpm
+      - docker build -t htakami-wp-php-fpm:$IMAGE_TAG ./ecs/php-fpm
+      - docker tag htakami-wp-php-fpm:$IMAGE_TAG $ECR_BASE/htakami-wp-php-fpm:$IMAGE_TAG
+      - docker tag htakami-wp-php-fpm:$IMAGE_TAG $ECR_BASE/htakami-wp-php-fpm:latest
+
+  post_build:
+    commands:
+      - echo "=== ECR へプッシュ ==="
+
+      - docker push $ECR_BASE/htakami-wp-nginx:$IMAGE_TAG
+      - docker push $ECR_BASE/htakami-wp-nginx:latest
+      - docker push $ECR_BASE/htakami-wp-php-fpm:$IMAGE_TAG
+      - docker push $ECR_BASE/htakami-wp-php-fpm:latest
+
+      - echo "=== CodeDeploy 用アーティファクト生成 ==="
+
+      # imageDetail.json: Blue/Green デプロイ用（CodeDeploy が参照するイメージURI）
+      # ※ ALB に向けるコンテナ（htakami-wp-nginx）のURIを指定する
+      - |
+        printf '{"ImageURI":"%s"}' \
+          "$ECR_BASE/htakami-wp-nginx:$IMAGE_TAG" > imageDetail.json
+
+      # taskdef.json: タスク定義テンプレート
+      # ecs-task-definition.json 内の 533876055951 とイメージタグを置換して生成
+      - |
+        sed \
+          -e "s|533876055951|$AWS_ACCOUNT_ID|g" \
+          -e "s|htakami-wp-nginx:latest|htakami-wp-nginx:$IMAGE_TAG|g" \
+          -e "s|htakami-wp-php-fpm:latest|htakami-wp-php-fpm:$IMAGE_TAG|g" \
+          ecs/ecs-task-definition.json > taskdef.json
+
+      # 生成ファイルの内容確認（CloudWatch Logs で確認できる）
+      - echo "--- imageDetail.json ---"
+      - cat imageDetail.json
+      - echo "--- taskdef.json (image部分のみ) ---"
+      - grep '"image"' taskdef.json
+      - echo "Build completed successfully"
+
+artifacts:
+  # discard-paths: yes により、ファイル名だけでアーティファクトに格納される
+  # CodePipeline の Deploy ステージで TaskDefinitionTemplatePath: "taskdef.json" と
+  # AppSpecTemplatePath: "appspec.yml" で直接参照できる
+  files:
+    - imageDetail.json
+    - taskdef.json
+    - ecs/appspec.yml
+  discard-paths: yes
